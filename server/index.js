@@ -72,6 +72,7 @@ async function gracefulShutdown() {
 	shuttingDown = true;
 	const forceTimer = setTimeout(() => process.exit(1), 15000);
 	if (typeof forceTimer.unref === "function") forceTimer.unref();
+	require('./lib/notificationBus').closeAll();
 	if (httpServer) await new Promise((resolve) => httpServer.close(() => resolve()));
 	await Promise.allSettled([usage.stop(), deadlineNotices.stop()]);
 	await pool.end().catch(() => {});
@@ -84,10 +85,17 @@ app.use("/api/health", require("./routes/health"));
 
 app.use(restoreSession);
 
-// Student accounts exist only to sign in and see their own profile: every other API is closed to them.
+// Student accounts exist only to sign in, see their own profile, and read/render approved syllabi of their enrolled subjects.
+// Template layout/logos, custom Word rendering, and signer e-signatures are read-only resources needed to display/export those approved syllabi.
+const isStudentAllowedApi = (req) => {
+	if (/^\/(auth|students)(\/|$)/.test(req.path)) return true;
+	if (req.method === "GET" && (/^\/settings\/template(\/logo\/(left|right))?$/.test(req.path) || /^\/users\/\d+\/signature$/.test(req.path))) return true;
+	if (req.method === "POST" && req.path === "/settings/template/docx/render") return true;
+	return false;
+};
 app.use("/api", (req, res, next) => {
 	const u = req.session.user;
-	if (u && u.role === "student" && !/^\/(auth|students)(\/|$)/.test(req.path)) return res.status(403).json({ error: "Not available for student accounts" });
+	if (u && u.role === "student" && !isStudentAllowedApi(req)) return res.status(403).json({ error: "Not available for student accounts" });
 	next();
 });
 

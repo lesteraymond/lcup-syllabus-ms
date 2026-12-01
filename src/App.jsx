@@ -2,7 +2,7 @@ import { installLocalizedValidation } from './i18n/validation';
 import { tr } from "./i18n/index.js";
 import { t as translateUI } from "./i18n/index.js";
 import { getLanguage, setLanguage, subscribeLanguage } from './i18n';
-import { canAuthor, isReviewer, roleAllows } from './lib/roles';
+import { canAuthor, canManageTemplate, isReviewer, roleAllows } from './lib/roles';
 import { createLanguagePreference } from './i18n/preference';
 import { useLanguageTransition } from './i18n/useLanguageTransition';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
@@ -10,12 +10,12 @@ import ChatModal from './components/ChatModal';
 import ConfirmModal from './components/ConfirmModal';
 import ChangePassword from './components/ChangePassword';
 import Login from './components/Login';
+import LandingPage from './views/LandingPage';
 import Sidebar from './components/Sidebar';
 import SyllabusCommentsModal from './components/SyllabusCommentsModal';
 import SyllabusViewModal from './components/SyllabusViewModal';
 import Topbar from './components/Topbar';
 import GeistToaster, { inferToastType } from './components/GeistToast';
-import GeistSpinner from './components/GeistSpinner';
 import MobileNav from './components/MobileNav';
 import { useMediaQuery, NARROW_QUERY } from './lib/useMediaQuery';
 import VersionHistoryModal from './components/VersionHistoryModal';
@@ -40,6 +40,7 @@ import Reports from './views/Reports';
 import Repository from './views/Repository';
 import ReviewApproval from './views/ReviewApproval';
 import Settings from './views/Settings';
+import SyllabusTemplateEditor from './views/SyllabusTemplateEditor';
 import { StudentDashboard, StudentSyllabi } from './views/StudentViews';
 import SyllabusBuilder from './views/SyllabusBuilder';
 import UsersRoles from './views/UsersRoles';
@@ -47,7 +48,7 @@ import AuditLog from './views/AuditLog';
 import SyllabusBuilderV2 from './views/builder2';
 import { AcademicYearContext, useAcademicYearScope } from './components/AcademicYearScope';
 import { groupOfPage } from './lib/academicYearScope';
-import { builderState, pageOfHash, routeOnLoad } from './lib/builderRoute';
+import { builderState, pageOfRoute, pagePath, routeOnLoad } from './lib/builderRoute';
 
 // The syllabus builder is the rebuilt one (src/views/builder2), also when the setting is missing: a production build has no .env of a developer's machine.
 // VITE_NEW_BUILDER=false at build time goes back to the previous builder.
@@ -109,13 +110,13 @@ export default function App() {
   // Only a page LOAD does that. Opening the builder sets #builder itself, and that hash change must not close it again: before,
   // every hash change did, so "New syllabus" and "Edit" closed the builder the moment it opened (E2E E02, 2026-11-20).
   const loadRoute = useRef(null);
-  if (!loadRoute.current) loadRoute.current = routeOnLoad(window.location.hash);
-  const pageFromHash = ({ onLoad = false } = {}) => {
-    const key = onLoad ? loadRoute.current.page : pageOfHash(window.location.hash);
+  if (!loadRoute.current) loadRoute.current = routeOnLoad(window.location);
+  const pageFromUrl = ({ onLoad = false } = {}) => {
+    const key = onLoad ? loadRoute.current.page : pageOfRoute(window.location);
     if (key === 'builder') return 'builder';
     return navItems.some(([k]) => k === key) ? key : 'dashboard';
   };
-  const [page, setPage] = useState(() => pageFromHash({ onLoad: true }));
+  const [page, setPage] = useState(() => pageFromUrl({ onLoad: true }));
   const homeOf = (u) => (u?.role === 'student' ? 'student-dashboard' : 'dashboard');
   const canOpenPage = (key, u) => {
     if (!u) return true;
@@ -124,33 +125,89 @@ export default function App() {
   };
   const userRef = useRef(user);
   userRef.current = user;
-  // Checked on every screen change, not only on load: typing #users into the address bar later must not open a screen the role has no access to.
+  // Checked on every screen change, not only on load: typing /users into the address bar later must not open a screen the role has no access to.
   useEffect(() => {
     if (!user) return;
     if (!canOpenPage(page, user)) setPage(homeOf(user));
   }, [user, page]);
+  const publicViewOf = (loc) => {
+    const p = pageOfRoute(loc);
+    if (p === 'login') return 'login';
+    if (p === 'register') return 'register';
+    return 'landing';
+  };
+  const [publicView, setPublicView] = useState(() => publicViewOf(window.location));
+  const [publicLeaving, setPublicLeaving] = useState(false);
+  const publicTimer = useRef(null);
+  useEffect(() => () => { if (publicTimer.current) clearTimeout(publicTimer.current); }, []);
+  const openPublicView = (next) => {
+    if (next === publicView) return;
+    const commit = () => {
+      setPublicView(next);
+      setPublicLeaving(false);
+      const target = next === 'login' ? '/login' : next === 'register' ? '/register' : '/';
+      if (window.location.pathname !== target || window.location.hash) {
+        try { window.history.pushState(null, '', target); } catch {}
+      }
+      try { window.scrollTo({ top: 0, behavior: 'auto' }); } catch {}
+    };
+    const reduced = typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reduced) { commit(); return; }
+    if (publicTimer.current) clearTimeout(publicTimer.current);
+    setPublicLeaving(true);
+    publicTimer.current = setTimeout(commit, 150);
+  };
+  const clearUrlRoute = () => {
+    const current = publicViewOf(window.location);
+    const target = current === 'login' ? '/login' : current === 'register' ? '/register' : '/';
+    if (window.location.pathname === target && !window.location.hash) return;
+    try { window.history.replaceState(null, '', target + (window.location.search || '')); } catch {}
+  };
+  const setUrlPage = (nextPage, { replace = false } = {}) => {
+    const target = pagePath(nextPage);
+    if (window.location.pathname === target && !window.location.hash) return;
+    try {
+      if (replace) window.history.replaceState(null, '', target);
+      else window.history.pushState(null, '', target);
+    } catch {}
+  };
   useEffect(() => {
-    if (!user || pageOfHash(window.location.hash) === page) return; // the builder's own "?id=..." stays
-    window.location.hash = page;
-  }, [user, page]);
+    if (!loading && !user) {
+      clearUrlRoute();
+      return;
+    }
+    if (!user) return;
+    if (pageOfRoute(window.location) === page && !window.location.hash) return; // the builder's own "?id=..." stays
+    const replace = window.location.pathname === '/' || Boolean(window.location.hash);
+    setUrlPage(page, { replace });
+  }, [loading, user, page]);
   useEffect(() => {
-    const onHash = () => {
-      const next = pageFromHash();
+    const onRoute = () => {
+      const next = pageFromUrl();
       const u = userRef.current;
+      if (!u) {
+        setPublicView(publicViewOf(window.location));
+        clearUrlRoute();
+        return;
+      }
       if (u && !canOpenPage(next, u)) {
         const home = homeOf(u);
         setPage(home);
-        if (pageOfHash(window.location.hash) !== home) window.location.hash = home;
+        setUrlPage(home, { replace: true });
         return;
       }
       if (next === 'builder') {
-        const st = builderState(window.location.hash);
+        const st = builderState(window.location);
         if (st && st.id) setEditing((cur) => (cur && cur.syllabusId === st.id ? cur : { syllabusId: st.id }));
       }
       setPage(next);
     };
-    window.addEventListener('hashchange', onHash);
-    return () => window.removeEventListener('hashchange', onHash);
+    window.addEventListener('popstate', onRoute);
+    window.addEventListener('hashchange', onRoute);
+    return () => {
+      window.removeEventListener('popstate', onRoute);
+      window.removeEventListener('hashchange', onRoute);
+    };
   }, []);
   // The academic year each screen shows (lib/academicYearScope.js): the data screens start on the current year, the work queues on every year the person may see.
   const yearScope = useAcademicYearScope(user);
@@ -204,6 +261,10 @@ export default function App() {
     setUser(u => u && !logoutPending.current ? { ...u, avatarUrl } : u);
   };
   const handleProfileChange = (profile) => setUser(current => current && current.id === profile.id && !logoutPending.current ? formatUser({ ...profile, preferredLanguage: current.preferredLanguage }) : current);
+  const handleOwnershipTransferred = (updatedUser) => {
+    if (updatedUser) handleProfileChange(updatedUser);
+    setPage('dashboard');
+  };
 
   useEffect(() => {
     onPasswordChangeRequired(() => setUser(u => (u && !u.mustChangePassword ? { ...u, mustChangePassword: true } : u))); // a call was refused: show the screen
@@ -290,7 +351,7 @@ export default function App() {
   useEffect(() => { if (user && canAuthor(user.role) && !user.mustChangePassword && (page === 'my-syllabi' || page === 'generator')) { fetchSyllabi(); fetchCommentCounts(); } }, [user, page, fetchSyllabi, fetchCommentCounts]);
 
   // Other people's new profile pictures arrive with the syllabus list and the message partners: read both again now and then, and when the tab comes back.
-  usePeriodicRefresh(!!user && user.role !== 'student' && !user.mustChangePassword && !loggingOut, () => { fetchSyllabi(); fetchMessages(); });
+  usePeriodicRefresh(!!user && user.role !== 'student' && !user.mustChangePassword && !loggingOut, () => { fetchSyllabi(); fetchMessages(); if (page === 'dashboard') fetchLogs(); });
   // Time in the system: a heartbeat while the tab is visible and the person is active (students have no dashboard and the server closes this to them).
   useActiveTime(!!user && user.role !== 'student' && !user.mustChangePassword && !loggingOut);
   // Students have no messages, notifications or syllabus list on the staff API (server/index.js refuses them), so nothing is polled for them.
@@ -314,6 +375,9 @@ export default function App() {
   const handleLogin = async (email, pass, remember) => {
     try {
       const data = await auth.login(email, pass, remember);
+      if (data && data.requires2fa) {
+        return { requires2fa: true, email: data.email || email };
+      }
       acceptUser(data.user);
       setPage('dashboard');
       return null;
@@ -322,9 +386,23 @@ export default function App() {
     }
   };
 
+  const handleVerify2fa = async (code) => {
+    try {
+      const data = await auth.verify2fa(code);
+      acceptUser(data.user);
+      setPage('dashboard');
+      return null;
+    } catch (err) {
+      return err.message || 'Invalid authenticator or backup code.';
+    }
+  };
+
   const handleGoogleLogin = async (idToken) => {
     try {
       const data = await auth.google(idToken);
+      if (data && data.requires2fa) {
+        return { requires2fa: true, email: data.email || '' };
+      }
       acceptUser(data.user);
       setPage('dashboard');
       return null;
@@ -351,6 +429,7 @@ export default function App() {
       seenNotifications.current = null; // the next person's existing notifications never chime
       setCommentCounts({});
       setPage('dashboard');
+      clearUrlRoute();
       setEditing(null);
       setChatCode(null);
       setHistCode(null);
@@ -456,6 +535,7 @@ export default function App() {
       }
       setEditing(null);
       await fetchSyllabi();
+      await fetchLogs();
       setPage(user.role === 'faculty' ? 'my-syllabi' : 'repository');
     } catch (err) { notify(translateUI("ui.submit_failed_adb15a") + err.message); }
   };
@@ -465,6 +545,7 @@ export default function App() {
     notify(res.status === 'approved' ? translateUI('publication.published') : wasExisting ? translateUI("ui.syllabus_saved_as_p0_60fc5d", { p0: (res.version) }) : translateUI("ui.syllabus_submitted_for_review_f317be"));
     setEditing(null);
     await fetchSyllabi();
+    await fetchLogs();
     setPage('my-syllabi');
   };
 
@@ -508,9 +589,25 @@ export default function App() {
   const studentPage = isStudent ? (String(page).startsWith('student-') ? page : 'student-dashboard') : page;
   const nav = navItems.filter(([, , , r]) => (isStudent ? r === 'student' : roleAllows(r, user?.role)));
 
-  if (loggingOut) return <div className="loading-screen" role="status" aria-live="polite" aria-busy="true"><GeistSpinner size={28} color="blue" /><p>{translateUI("ui.logging_out_3df779")}</p></div>;
-  if (loading) return <div className="loading-screen" role="status" aria-live="polite" aria-busy="true"><GeistSpinner size={28} color="blue" /><p>{translateUI("ui.loading_b04ba4")}</p></div>;
-  if (!user) return <Login onLogin={handleLogin} onGoogleLogin={handleGoogleLogin} />;
+  if (loggingOut) return <div className="loading-screen" role="status" aria-live="polite" aria-busy="true" aria-label={translateUI("ui.logging_out_3df779")}><span className="loading-wordmark" aria-hidden="true">{translateUI("ui.cite_brand_5b2e91")}</span><p>{translateUI("ui.logging_out_3df779")}</p></div>;
+  if (loading) return <div className="loading-screen" role="status" aria-live="polite" aria-busy="true" aria-label={translateUI("ui.loading_b04ba4")}><span className="loading-wordmark" aria-hidden="true">{translateUI("ui.cite_brand_5b2e91")}</span></div>;
+  if (!user) {
+    return (
+      <div key={publicView} className={`public-stage ${publicLeaving ? 'is-leaving' : 'is-entering'}`}>
+        {publicView === 'landing' ? (
+          <LandingPage onSignIn={() => openPublicView('login')} onStudentRegister={() => openPublicView('register')} />
+        ) : (
+          <Login
+            initialMode={publicView === 'register' ? 'register' : 'login'}
+            onBackToLanding={() => openPublicView('landing')}
+            onLogin={handleLogin}
+            onVerify2fa={handleVerify2fa}
+            onGoogleLogin={handleGoogleLogin}
+          />
+        )}
+      </div>
+    );
+  }
   if (user.mustChangePassword) return <ChangePassword user={user} onDone={() => setUser((u) => ({ ...u, mustChangePassword: false }))} onLogout={handleLogout} />;
 
   return (
@@ -518,11 +615,11 @@ export default function App() {
     <div ref={languageShell} className="app-shell" data-sidebar-collapsed={sidebarCollapsed ? 'true' : 'false'} data-page={studentPage}>
       {!narrow && <Sidebar page={studentPage} setPage={(p) => { if (NEW_BUILDER && p === 'builder') setEditing(null); setPage(p); }} nav={nav} collapsed={sidebarCollapsed} onToggle={() => setSidebarCollapsed(c => !c)} />}
       <main className="workspace" data-page={studentPage}>
-        <Topbar page={studentPage} onLogout={handleLogout} user={user} unread={unread} threads={threads} msgDrop={msgDrop} setMsgDrop={setMsgDrop} setChatCode={setChatCode} markRead={markRead} notify={notify} onAvatarChange={handleAvatarChange} notifications={notifications} onOpenNotification={openNotification} onMarkAllNotificationsRead={markAllNotificationsRead}
+        <Topbar page={studentPage} onLogout={handleLogout} user={user} unread={unread} threads={threads} msgDrop={msgDrop} setMsgDrop={setMsgDrop} setChatCode={setChatCode} markRead={markRead} notify={notify} onAvatarChange={handleAvatarChange} notifications={notifications} onOpenNotification={openNotification} onMarkAllNotificationsRead={markAllNotificationsRead} onRefreshNotifications={fetchNotifications}
           syllabi={syllabi} nav={nav} onOpenSyllabus={setViewCode} onGoPage={(p) => { if (NEW_BUILDER && p === 'builder') setEditing(null); setPage(p); }} />
         {narrow && <MobileNav page={studentPage} setPage={(p) => { if (NEW_BUILDER && p === 'builder') setEditing(null); setPage(p); setMobileNavOpen(false); }} nav={nav} open={mobileNavOpen} onToggle={() => setMobileNavOpen(o => !o)} />}
         <div className={`page-wrap ${page === 'dashboard' ? 'page-wrap-dashboard' : ''}`}>
-          <div key={['builder', 'generator', 'courses', 'settings'].includes(studentPage) ? studentPage : `${studentPage}:${currentYearLabel}`} className="page-stage">
+          <div key={['builder', 'generator', 'courses', 'template', 'settings'].includes(studentPage) ? studentPage : `${studentPage}:${currentYearLabel}`} className="page-stage">
           {isStudent && studentPage === 'student-dashboard' && <StudentDashboard user={user} setPage={setPage} />}
           {isStudent && studentPage === 'student-syllabi' && <StudentSyllabi />}
           {!isStudent && (<>
@@ -539,10 +636,11 @@ export default function App() {
           {page === 'compliance' && user.role === 'admin' && <Compliance syllabi={syllabi} />}
           {page === 'analytics' && canAuthor(user.role) && <Analytics syllabi={syllabi} user={user} notify={notify} />}
           {page === 'reports' && canAuthor(user.role) && <Reports syllabi={syllabi} user={user} notify={notify} />}
-          {page === 'users' && user.role === 'admin' && <UsersRoles user={user} notify={notify} onManageSubjects={() => setPage('courses')} />}
+          {page === 'users' && user.role === 'admin' && <UsersRoles user={user} notify={notify} onManageSubjects={() => setPage('courses')} onOwnershipTransferred={handleOwnershipTransferred} />}
           {page === 'audit-log' && user.role === 'admin' && <AuditLog user={user} notify={notify} />}
           {page === 'courses' && user.role === 'admin' && <CourseOutcomes notify={notify} onCatalogChanged={() => { fetchSyllabi(); fetchLogs(); fetchMessages(); fetchNotifications(); }} />}
-          {page === 'settings' && <Settings user={user} notify={notify} onAvatarChange={handleAvatarChange} onProfileChange={handleProfileChange} language={language} languageBusy={languageBusy} onLanguageChange={changeLanguage} />}
+          {page === 'template' && canManageTemplate(user.role) && <SyllabusTemplateEditor user={user} notify={notify} />}
+          {page === 'settings' && <Settings user={user} notify={notify} onAvatarChange={handleAvatarChange} onProfileChange={handleProfileChange} language={language} languageBusy={languageBusy} onLanguageChange={changeLanguage} onOpenTemplate={() => setPage('template')} />}
           </>)}
           </div>
         </div>

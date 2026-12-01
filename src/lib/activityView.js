@@ -23,6 +23,7 @@ export const KINDS = {
   name_change: { icon: 'identificationCard', tone: 'info', verb: 'changed the name', account: true },
   photo_change: { icon: 'userCircle', tone: 'quiet', verb: 'changed the profile photo', account: true },
   language_change: { icon: 'translate', tone: 'quiet', verb: 'changed the language', account: true },
+  signature_change: { icon: 'pen', tone: 'quiet', verb: 'changed the e-signature', account: true },
   draft_create: { icon: 'filePlus', tone: 'info', verb: 'started a new draft' },
   content_edit: { icon: 'pencilSquare', tone: 'quiet', verb: 'edited' },
   syllabus_delete: { icon: 'trash', tone: 'warn', verb: 'deleted' },
@@ -38,6 +39,7 @@ export const KINDS = {
   user_enable: { icon: 'sealCheck', tone: 'good', verb: 'enabled the account of', manages: true },
   user_delete: { icon: 'eyeSlash', tone: 'bad', verb: 'removed the account of', manages: true },
   user_assignments: { icon: 'graduationCap', tone: 'quiet', verb: 'changed the assignments of', manages: true },
+  admin_transfer: { icon: 'arrowUpRight', tone: 'warn', verb: 'transferred administrator ownership to', manages: true },
 };
 // The note under an account row, from what the server stored (never a password): how the person signed in, which language, ...
 const NOTES = {
@@ -47,6 +49,7 @@ const NOTES = {
   language_change: { en: 'English', tl: 'Tagalog' },
 };
 const PHOTO_VERBS = { upload: 'changed the profile photo', google: 'used the Google photo as the profile photo', remove: 'removed the profile photo', remove_other: 'removed the profile photo of' };
+const SIGNATURE_VERBS = { upload: 'updated the e-signature', remove: 'removed the e-signature' };
 // An edit or a deletion says what it was: a draft, or a syllabus in another status.
 const ON_DRAFT = { draft_create: 'started a new draft of', content_edit: 'edited the draft of', syllabus_delete: 'deleted the draft of' };
 const ON_SYLLABUS = { content_edit: 'edited', syllabus_delete: 'deleted' };
@@ -63,7 +66,7 @@ const FALLBACK = { icon: 'notePencil', tone: 'quiet', verb: 'made a change to' }
 // Security, auth, and administrative oversight actions belong in the Admin Audit Log, not in a user's personal Recent Activity feed.
 export const AUDIT_ONLY_ACTIONS = new Set([
   'login', 'logout', 'login_failed', 'password_change', 'terms_accept',
-  'user_create', 'user_credentials', 'user_disable', 'user_enable', 'user_delete', 'user_assignments',
+  'user_create', 'user_credentials', 'user_disable', 'user_enable', 'user_delete', 'user_assignments', 'admin_transfer',
 ]);
 export const isRecentActivity = (log) => !(log && AUDIT_ONLY_ACTIONS.has(log.action));
 
@@ -101,9 +104,10 @@ export function describeActivity(log, index = 0, viewerId = null) {
     if (action === 'name_change') detail = notes; // "Old Name → New Name": names, not translated
     if (action === 'terms_accept') detail = notes.split(' at ')[0]; // the version agreed to ("2026-11-24")
     if (action === 'photo_change') { verb = PHOTO_VERBS[notes] || verb; if (notes === 'remove_other') subject = String((log && log.courseCode) || '').trim() || 'another account'; }
+    if (action === 'signature_change') verb = SIGNATURE_VERBS[notes] || verb;
   } else if (kind.manages) {
     subject = code || 'an account'; detail = ''; // the account's name, recorded at the time
-    if (action === 'user_create') note = ROLE_LABELS[notes] || '';
+    if (action === 'user_create' || action === 'admin_transfer') note = ROLE_LABELS[notes] || '';
     if (action === 'user_assignments' && /^\d+$/.test(notes)) note = 'Subjects assigned: ' + notes;
   } else if (action === 'draft_create') {
     if (code || title) verb = ON_DRAFT.draft_create; else { subject = ''; detail = ''; } // a new draft has no subject until one is chosen

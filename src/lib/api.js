@@ -62,7 +62,7 @@ async function request(path, { timeoutMs = DEFAULT_TIMEOUT_MS, ...options } = {}
     res = await fetch(`${API}${path}`, {
       credentials: 'include',
       ...options,
-      signal: withTimeoutSignal(options.signal, timeoutMs),
+      signal: options.keepalive && !options.signal ? undefined : withTimeoutSignal(options.signal, timeoutMs),
       headers: authHeaders({ 'Content-Type': 'application/json', ...options.headers }),
     });
   } catch (err) {
@@ -99,7 +99,8 @@ export const students = {
     fd.append('cor', file);
     return requestForm('/students/scan', { method: 'POST', body: fd, fallbackLabel: 'Scan failed', timeoutMs: 70 * 1000 });
   },
-  register: (password) => request('/students/register', { method: 'POST', body: JSON.stringify({ password }) }),
+  sendCode: (email) => request('/students/send-code', { method: 'POST', body: JSON.stringify({ email }) }),
+  register: (password, email, code) => request('/students/register', { method: 'POST', body: JSON.stringify({ password, email, code }) }),
   me: () => request('/students/me'),
   // Read-only: the approved syllabi of the student's enrolled subjects, and one of them with its content.
   syllabi: () => request('/students/syllabi'),
@@ -114,6 +115,15 @@ export const auth = {
     if (data.token) tokenStore.set(data.token);
     return data;
   },
+  verify2fa: async (code) => {
+    const data = await request('/auth/login/2fa', { method: 'POST', body: JSON.stringify({ code }) });
+    if (data.token) tokenStore.set(data.token);
+    return data;
+  },
+  twoFactorStatus: () => request('/auth/2fa/status'),
+  twoFactorSetup: () => request('/auth/2fa/setup', { method: 'POST' }),
+  twoFactorEnable: (code) => request('/auth/2fa/enable', { method: 'POST', body: JSON.stringify({ code }) }),
+  twoFactorDisable: ({ password, code }) => request('/auth/2fa/disable', { method: 'POST', body: JSON.stringify({ password, code }) }),
   google: async (idToken) => {
     const data = await request('/auth/google', { method: 'POST', body: JSON.stringify({ token: idToken }) });
     tokenStore.set(data.token);
@@ -310,7 +320,12 @@ export const syllabusCheck = {
   }),
   decide: (runId, body) => request(`/syllabus-check/runs/${seg(runId)}/decisions`, { method: 'POST', body: JSON.stringify(body) }),
   // AI Syllabus Generator: the sections of a first draft for the saved syllabus (the request saves nothing; the page saves the sections into the syllabus).
-  generate: (syllabusId, guidance) => request(`/syllabus-check/syllabi/${seg(syllabusId)}/generate`, { method: 'POST', body: JSON.stringify(guidance && guidance.trim() ? { guidance: guidance.trim() } : {}) }),
+  generate: (syllabusId, guidance, weekSchedule) => {
+    const payload = {};
+    if (guidance && guidance.trim()) payload.guidance = guidance.trim();
+    if (Array.isArray(weekSchedule) && weekSchedule.length) payload.weekSchedule = weekSchedule;
+    return request(`/syllabus-check/syllabi/${seg(syllabusId)}/generate`, { method: 'POST', body: JSON.stringify(payload) });
+  },
   generateStatus: (syllabusId) => request(`/syllabus-check/syllabi/${seg(syllabusId)}/generate`),
   generateClear: (syllabusId) => request(`/syllabus-check/syllabi/${seg(syllabusId)}/generate`, { method: 'DELETE' }),
 };
@@ -332,6 +347,7 @@ export const messages = {
 export const notifications = {
   list: () => request('/notifications'),
   summary: () => request('/notifications/summary'),
+  streamUrl: () => `${API}/notifications/stream`,
   markRead: (id) => request(`/notifications/${seg(id)}/read`, { method: 'PUT' }),
   readAll: () => request('/notifications/read-all', { method: 'PUT' }),
 };
@@ -341,6 +357,42 @@ export const adminSettings = {
   // the switches that change the app for everyone (strict step order, AI checking, email), readable by any signed-in person
   policy: () => request('/settings/policy'),
   save: (settings) => request('/settings', { method: 'PUT', body: JSON.stringify(settings) }),
+  // Editable institutional LCUP syllabus template (readable by all signed-in users; editable by VPAA & admin).
+  template: () => request('/settings/template'),
+  saveTemplate: (template) => request('/settings/template', { method: 'PUT', body: JSON.stringify(template) }),
+  resetTemplate: () => request('/settings/template/reset', { method: 'POST' }),
+  uploadTemplateLogo: (side, file) => {
+    const body = new FormData();
+    body.append('file', file);
+    return requestForm(`/settings/template/logo/${seg(side)}`, { method: 'POST', body });
+  },
+  removeTemplateLogo: (side) => request(`/settings/template/logo/${seg(side)}`, { method: 'DELETE' }),
+  uploadTemplateDocx: (file) => {
+    const body = new FormData();
+    body.append('file', file);
+    return requestForm('/settings/template/docx', { method: 'POST', body });
+  },
+  removeTemplateDocx: () => request('/settings/template/docx', { method: 'DELETE' }),
+  downloadTemplateStarterDocx: async () => {
+    const res = await fetch(`${API}/settings/template/docx/starter`, { credentials: 'include', headers: authHeaders() });
+    if (!res.ok) throw new Error('Could not generate starter Word template.');
+    return res.blob();
+  },
+  downloadCustomTemplateDocx: async () => {
+    const res = await fetch(`${API}/settings/template/docx`, { credentials: 'include', headers: authHeaders() });
+    if (!res.ok) throw new Error('Could not download custom Word template.');
+    return res.blob();
+  },
+  renderCustomTemplateDocx: async (content, fallback) => {
+    const res = await fetch(`${API}/settings/template/docx/render`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json', ...authHeaders() },
+      body: JSON.stringify({ content, fallback }),
+    });
+    if (!res.ok) return null;
+    return res.blob();
+  },
 };
 
 export const users = {
@@ -353,6 +405,7 @@ export const users = {
   remove: (id) => request(`/users/${seg(id)}`, { method: 'DELETE' }),
   disable: (id) => request(`/users/${seg(id)}/disable`, { method: 'POST' }),
   enable: (id) => request(`/users/${seg(id)}/enable`, { method: 'POST' }),
+  transferAdmin: (id) => request(`/users/${seg(id)}/transfer-admin`, { method: 'POST' }),
   // Email a user a new generated password (replaces the current one; they must choose their own at the next sign-in).
   resendCredentials: (id) => request(`/users/${seg(id)}/resend-credentials`, { method: 'POST' }),
   // Programs and courses an admin assigned to a faculty member. Faculty can create syllabi only for these.
@@ -367,6 +420,13 @@ export const users = {
     return requestForm('/users/me/avatar', { method: 'POST', body, fallbackLabel: 'Upload failed' });
   },
   removeAvatar: () => request('/users/me/avatar', { method: 'DELETE' }),
+  mySignature: () => request('/users/me/signature'),
+  uploadSignature: (file) => {
+    const body = new FormData();
+    body.append('file', file);
+    return requestForm('/users/me/signature', { method: 'POST', body, fallbackLabel: 'Signature upload failed' });
+  },
+  removeSignature: () => request('/users/me/signature', { method: 'DELETE' }),
 };
 
 

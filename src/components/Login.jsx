@@ -5,8 +5,10 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import StudentRegister from './StudentRegister';
 import GoogleSignInButton from './GoogleSignInButton';
 import ForgotPassword from './ForgotPassword';
+import TwoFactorModal from './TwoFactorModal';
 import LoginConstellation from './LoginConstellation';
 import { Icon } from './ui';
+import { LANDING_COPY } from '../data/landingContent';
 
 const RECENT_KEY = 'sms_recent_logins';
 const MAX_RECENT = 5;
@@ -34,9 +36,14 @@ function removeRecentEmail(email) {
   return next;
 }
 
-export default function Login({ onLogin, onGoogleLogin }) {
-  const [mode, setMode] = useState('login');
+export default function Login({ onLogin, onVerify2fa, onGoogleLogin, initialMode = 'login', onBackToLanding }) {
+  const [mode, setMode] = useState(initialMode);
+  useEffect(() => { setMode(initialMode); }, [initialMode]);
   const [form, setForm] = useState({ user: '', pass: '' });
+  const [twoFaOpen, setTwoFaOpen] = useState(false);
+  const [twoFaEmail, setTwoFaEmail] = useState('');
+  const [twoFaBusy, setTwoFaBusy] = useState(false);
+  const [twoFaError, setTwoFaError] = useState('');
   const [showPass, setShowPass] = useState(false);
   const [error, setError] = useState('');
   const [remember, setRemember] = useState(false);
@@ -97,11 +104,35 @@ export default function Login({ onLogin, onGoogleLogin }) {
   const submit = async (e) => {
     e.preventDefault();
     if (!form.user.trim() || !form.pass.trim()) { setError(translateUI("ui.enter_your_username_email_and_password_7bf61f")); return; }
-    const err = await onLogin(form.user, form.pass, remember);
-    if (err) {
-      setError(err);
+    setError('');
+    const result = await onLogin(form.user, form.pass, remember);
+    if (result && typeof result === 'object' && result.requires2fa) {
+      setTwoFaEmail(result.email || form.user.trim());
+      setTwoFaError('');
+      setTwoFaOpen(true);
+      return;
+    }
+    if (result) {
+      setError(result);
     } else {
       setRecent(saveRecentEmail(form.user));
+    }
+  };
+  const submit2fa = async (code) => {
+    const clean = String(code || '').trim();
+    if (!clean) { setTwoFaError('Enter your 6-digit authenticator code or a backup code.'); return; }
+    setTwoFaBusy(true);
+    setTwoFaError('');
+    try {
+      const err = await onVerify2fa(clean);
+      if (err) {
+        setTwoFaError(err);
+      } else {
+        setTwoFaOpen(false);
+        setRecent(saveRecentEmail(twoFaEmail || form.user));
+      }
+    } finally {
+      setTwoFaBusy(false);
     }
   };
   return (
@@ -116,6 +147,15 @@ export default function Login({ onLogin, onGoogleLogin }) {
         </div>
       </section>
       <section className="login-panel">
+        {onBackToLanding && (
+          <button type="button" className="login-back-home" onClick={onBackToLanding}>
+            <span aria-hidden="true">←</span>
+            <span>{LANDING_COPY.brandTitle}</span>
+          </button>
+        )}
+        <div className="login-mobile-brand">
+          <img className="login-logo" src="/cite-logo.png" alt={translateUI("ui.college_logo_1df91f")} />
+        </div>
         {mode === 'register' ? (
           <StudentRegister onBack={() => setMode('login')} />
         ) : mode === 'forgot' ? (
@@ -172,7 +212,20 @@ export default function Login({ onLogin, onGoogleLogin }) {
           {error && <div className="form-error">{tr(error)}</div>}
           <StableButton className="btn primary wide" type="submit">{translateUI("ui.sign_in_f8492c")}</StableButton>
           <div className="or"><span />{translateUI("ui.or_175835")}<span /></div>
-          <GoogleSignInButton onCredential={async (idToken) => { setError(''); const err = await onGoogleLogin(idToken); if (err) setError(err); }} onError={setError} />
+          <GoogleSignInButton
+            onCredential={async (idToken) => {
+              setError('');
+              const result = await onGoogleLogin(idToken);
+              if (result && typeof result === 'object' && result.requires2fa) {
+                setTwoFaEmail(result.email || '');
+                setTwoFaError('');
+                setTwoFaOpen(true);
+                return;
+              }
+              if (result) setError(result);
+            }}
+            onError={setError}
+          />
           <div className="register-cta">
             <StableButton className="btn outline wide" type="button" onClick={() => setMode('register')}>{translateUI("ui.register_for_students_2f6e9d")}</StableButton>
           </div>
@@ -183,6 +236,16 @@ export default function Login({ onLogin, onGoogleLogin }) {
         </form>
         )}
       </section>
+      {twoFaOpen && (
+        <TwoFactorModal
+          email={twoFaEmail}
+          busy={twoFaBusy}
+          error={twoFaError}
+          onClearError={() => setTwoFaError('')}
+          onVerify={submit2fa}
+          onClose={() => { setTwoFaOpen(false); setTwoFaError(''); }}
+        />
+      )}
     </div>
   );
 }

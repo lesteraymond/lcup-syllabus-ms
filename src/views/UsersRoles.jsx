@@ -1,8 +1,11 @@
 import StableButton from '../components/StableButton';
+import GeistModal from '../components/GeistModal';
+import ConfirmModal from '../components/ConfirmModal';
 import { tr } from "../i18n/index.js";
 import { t as translateUI } from "../i18n/index.js";
-import { useState, useEffect, useMemo } from 'react';
-import { Avatar, PageHead } from '../components/ui';
+import { useState, useEffect, useMemo, useRef, useLayoutEffect } from 'react';
+import { createPortal } from 'react-dom';
+import { Avatar, Icon, PageHead } from '../components/ui';
 import { users as usersApi } from '../lib/api';
 import AssignmentsPanel from './AssignmentsPanel';
 import { ROLE_LABELS, ROLE_ORDER, STAFF_ROLES, byRoleOrder } from '../lib/roles';
@@ -35,18 +38,167 @@ const ROLE_GROUPS = [
   { role: 'student', titleKey: 'users.group.student', subKey: 'users.group.studentSub', accent: 'student' },
 ];
 
-export default function UsersRoles({ user, notify, onManageSubjects }) { // user: the signed-in administrator, whose own row cannot be disabled or removed
+function UserActionsMenu({ person, currentUserId, resendingId, onAssign, onTransfer, onResend, onToggleDisabled, onRemove }) {
+  const [open, setOpen] = useState(false);
+  const [pos, setPos] = useState(null);
+  const triggerRef = useRef(null);
+  const menuRef = useRef(null);
+
+  const isSelf = person.id === currentUserId;
+  const canAssign = person.role === 'faculty' || person.role === 'admin';
+  const canTransfer = STAFF_ROLES.includes(person.role) && person.role !== 'admin' && !person.disabled && !isSelf;
+  const canResend = Boolean(ROLE_LABELS[person.role]) || Boolean(person.role === 'student' && person.recoveryEmail);
+  const hasPrimary = canAssign || canTransfer || canResend;
+
+  useLayoutEffect(() => {
+    if (!open || !triggerRef.current) return;
+    const rect = triggerRef.current.getBoundingClientRect();
+    const menuWidth = 216;
+    const estHeight = 232;
+    const gap = 6;
+    const edge = 8;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const left = Math.max(edge, Math.min(rect.right - menuWidth, vw - menuWidth - edge));
+    const next = { left, minWidth: menuWidth };
+    if (rect.bottom + gap + estHeight > vh && rect.top - gap - estHeight >= edge) {
+      next.bottom = Math.max(edge, vh - rect.top + gap);
+    } else {
+      next.top = rect.bottom + gap;
+    }
+    setPos(next);
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    const onPointerDown = (e) => {
+      if (triggerRef.current?.contains(e.target) || menuRef.current?.contains(e.target)) return;
+      setOpen(false);
+    };
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
+    };
+    const onViewportChange = () => setOpen(false);
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('keydown', onKeyDown);
+    window.addEventListener('scroll', onViewportChange, true);
+    window.addEventListener('resize', onViewportChange);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('scroll', onViewportChange, true);
+      window.removeEventListener('resize', onViewportChange);
+    };
+  }, [open]);
+
+  const run = (fn) => {
+    setOpen(false);
+    fn();
+  };
+
+  return (
+    <div className="user-actions">
+      <button
+        ref={triggerRef}
+        type="button"
+        className="ur-menu-btn"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label={translateUI("ui.actions_c3cd63")}
+        title={translateUI("ui.actions_c3cd63")}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
+          <circle cx="5" cy="12" r="1.75" />
+          <circle cx="12" cy="12" r="1.75" />
+          <circle cx="19" cy="12" r="1.75" />
+        </svg>
+      </button>
+      {open && pos && typeof document !== 'undefined' && createPortal(
+        <div
+          ref={menuRef}
+          className="ur-menu"
+          role="menu"
+          aria-label={translateUI("ui.actions_c3cd63")}
+          style={pos}
+        >
+          {canAssign && (
+            <button type="button" role="menuitem" className="ur-menu-item" onClick={() => run(() => onAssign(person))}>
+              <Icon name="subject" size={15} />
+              <span>{translateUI("ui.assignments_057d58")}</span>
+            </button>
+          )}
+          {canTransfer && (
+            <button type="button" role="menuitem" className="ur-menu-item" data-testid="transfer-admin" onClick={() => run(() => onTransfer(person))}>
+              <Icon name="shieldCheck" size={15} />
+              <span>{translateUI('users.transferAdmin')}</span>
+            </button>
+          )}
+          {canResend && (
+            <button type="button" role="menuitem" className="ur-menu-item" disabled={resendingId === person.id} onClick={() => run(() => onResend(person))}>
+              <Icon name="envelope" size={15} />
+              <span>{translateUI("ui.resend_credentials_1ba6fd")}</span>
+            </button>
+          )}
+          {hasPrimary && <div className="ur-menu-sep" role="separator" />}
+          <button
+            type="button"
+            role="menuitem"
+            className="ur-menu-item"
+            data-testid="account-toggle"
+            disabled={isSelf}
+            title={isSelf ? translateUI('account.cannotDisableSelf') : undefined}
+            onClick={() => run(() => onToggleDisabled(person))}
+          >
+            <Icon name={person.disabled ? 'checkCircle' : 'denied'} size={15} />
+            <span>{translateUI(person.disabled ? 'users.enable' : 'users.disable')}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="ur-menu-item danger"
+            disabled={isSelf}
+            title={isSelf ? translateUI('system.you_cannot_remove_your_own_account_bd66f1') : undefined}
+            onClick={() => run(() => onRemove(person))}
+          >
+            <Icon name="trash" size={15} />
+            <span>{translateUI("ui.remove_e96390")}</span>
+          </button>
+        </div>,
+        document.body
+      )}
+    </div>
+  );
+}
+
+export default function UsersRoles({ user, notify, onManageSubjects, onOwnershipTransferred }) { // user: the signed-in administrator, whose own row cannot be disabled or removed
   const [people, setPeople] = useState([]);
   const ordered = useMemo(() => [...people].sort(byRoleOrder), [people]); // VPAA, Asst. VPAA, LIC Director, administrator, faculty, students; then by name
   const [showForm, setShowForm] = useState(false);
   const [form, setForm] = useState(EMPTY_FORM);
   const [saving, setSaving] = useState(false);
+  const [resendingId, setResendingId] = useState(null);
   const [assigning, setAssigning] = useState(null); // the faculty member (or administrator: they write syllabi too) whose assignments are open
+  const [transferTarget, setTransferTarget] = useState(null);
+  const [transferEmail, setTransferEmail] = useState('');
+  const [transferring, setTransferring] = useState(false);
   const [roleFilter, setRoleFilter] = useState('all');
   const [query, setQuery] = useState('');
   const [collapsed, setCollapsed] = useState({});
+  const [pending, setPending] = useState(null); // in-app confirmation for resend / disable / remove (replaces the browser's confirm() popup)
 
-  const fetchUsers = () => usersApi.list().then(setPeople).catch(() => {});
+  const fetchUsers = async () => {
+    try {
+      const list = await usersApi.list();
+      setPeople(list);
+      return list;
+    } catch {
+      return null;
+    }
+  };
 
   useEffect(() => { fetchUsers(); }, []);
 
@@ -61,7 +213,7 @@ export default function UsersRoles({ user, notify, onManageSubjects }) { // user
     const known = new Set(ROLE_GROUPS.map(g => g.role));
     const matches = (p) => {
       if (!trimmedQuery) return true;
-      const hay = `${p.firstName || ''} ${p.lastName || ''} ${p.email || ''}`.toLowerCase();
+      const hay = `${p.firstName || ''} ${p.lastName || ''} ${p.email || ''} ${p.recoveryEmail || ''}`.toLowerCase();
       return hay.includes(trimmedQuery);
     };
     const buckets = ROLE_GROUPS.map(g => ({
@@ -79,45 +231,141 @@ export default function UsersRoles({ user, notify, onManageSubjects }) { // user
 
   const toggleGroup = (role) => setCollapsed(prev => ({ ...prev, [role]: !prev[role] }));
 
+  const ensureVisible = (created) => {
+    if (!created) return;
+    if (roleFilter !== 'all' && roleFilter !== created.role) setRoleFilter('all');
+    setCollapsed(prev => (prev[created.role] ? { ...prev, [created.role]: false } : prev));
+    if (trimmedQuery) {
+      const hay = `${created.firstName || ''} ${created.lastName || ''} ${created.email || ''}`.toLowerCase();
+      if (!hay.includes(trimmedQuery)) setQuery('');
+    }
+  };
+
   const addUser = async (e) => {
     e.preventDefault();
     if (saving) return;
+    const submittedEmail = form.email.trim().toLowerCase();
     setSaving(true);
     try {
       const made = await usersApi.create(form);
+      setPeople(prev => [
+        {
+          id: made.id,
+          email: made.email,
+          role: made.role,
+          firstName: made.firstName,
+          lastName: made.lastName,
+          avatarUrl: made.avatarUrl ?? null,
+          disabled: false,
+          createdAt: made.createdAt || new Date().toISOString(),
+        },
+        ...prev.filter(p => p.id !== made.id),
+      ]);
+      ensureVisible(made);
       setForm(EMPTY_FORM);
       setShowForm(false);
-      fetchUsers();
+      await fetchUsers();
       notify(made.emailSent
         ? translateUI("ui.user_created_their_username_and_a_temporary_password_were_sent_to_c6e730") + made.email + '.'
         : translateUI("ui.user_created_but_no_email_was_sent_161a02") + tr(mailProblem(made.emailReason)) + translateUI("ui.use_resend_credentials_once_it_works_7a3632"));
-    } catch (err) { notify(translateUI("ui.failed_9500be") + err.message); }
+    } catch (err) {
+      if (!err?.status || err.status === 409) {
+        const latest = await fetchUsers();
+        const created = !err?.status && Array.isArray(latest)
+          ? latest.find(p => String(p.email || '').toLowerCase() === submittedEmail)
+          : null;
+        if (created) {
+          ensureVisible(created);
+          setForm(EMPTY_FORM);
+          setShowForm(false);
+          notify(translateUI("ui.user_created_but_no_email_was_sent_161a02") + tr(mailProblem('unreachable')) + translateUI("ui.use_resend_credentials_once_it_works_7a3632"));
+          return;
+        }
+      }
+      notify(translateUI("ui.failed_9500be") + err.message);
+    }
     finally { setSaving(false); }
   };
 
-  const resend = async (p) => {
-    if (!window.confirm(tr('Send ' + p.firstName + ' ' + p.lastName + ' a new temporary password? It replaces their current password, and they must choose their own at the next sign-in.'))) return;
+  const resend = (p) => {
+    if (resendingId === p.id) return;
+    setPending({
+      title: translateUI('users.resendTitle'),
+      message: translateUI('users.confirmResend', { name: p.firstName + ' ' + p.lastName }),
+      label: translateUI('users.resendConfirm'),
+      tone: 'primary',
+      onConfirm: () => doResend(p),
+    });
+  };
+  const doResend = async (p) => {
+    setResendingId(p.id);
     try {
       const r = await usersApi.resendCredentials(p.id);
       notify(r.emailSent ? translateUI("ui.new_credentials_sent_to_cca8dd") + r.email + '.' : translateUI("ui.nothing_was_changed_the_email_could_not_be_sent_3b7ba4") + tr(mailProblem(r.emailReason)));
     } catch (err) { notify(translateUI("ui.failed_9500be") + err.message); }
+    finally { setResendingId(null); }
   };
 
-  const toggleDisabled = async (p) => {
-    if (!p.disabled && !window.confirm(translateUI('users.confirmDisable', { name: p.firstName + ' ' + p.lastName }))) return;
+  const toggleDisabled = (p) => {
+    if (p.disabled) { doToggleDisabled(p); return; }
+    setPending({
+      title: translateUI('users.disableTitle'),
+      message: translateUI('users.confirmDisable', { name: p.firstName + ' ' + p.lastName }),
+      label: translateUI('users.disable'),
+      onConfirm: () => doToggleDisabled(p),
+    });
+  };
+  const doToggleDisabled = async (p) => {
     try {
       await (p.disabled ? usersApi.enable(p.id) : usersApi.disable(p.id));
-      fetchUsers();
+      await fetchUsers();
       notify(translateUI(p.disabled ? 'users.enabledDone' : 'users.disabledDone'));
     } catch (err) { notify(translateUI("ui.failed_9500be") + err.message); }
   };
-  const removeUser = async (p) => {
-    if (!window.confirm(tr('Remove ' + p.firstName + ' ' + p.lastName + '? They will no longer be able to sign in, and their syllabi will be deleted.'))) return;
+  const removeUser = (p) => {
+    setPending({
+      title: translateUI('users.removeTitle'),
+      message: translateUI('users.confirmRemove', { name: p.firstName + ' ' + p.lastName }),
+      label: translateUI("ui.remove_e96390"),
+      onConfirm: () => doRemoveUser(p),
+    });
+  };
+  const doRemoveUser = async (p) => {
     try {
       await usersApi.remove(p.id);
-      fetchUsers();
+      await fetchUsers();
       notify(translateUI("ui.user_removed_f2fdb9"));
     } catch (err) { notify(translateUI("ui.failed_9500be") + err.message); }
+  };
+
+  const openTransfer = (p) => {
+    setTransferTarget(p);
+    setTransferEmail('');
+  };
+
+  const closeTransfer = () => {
+    if (transferring) return;
+    setTransferTarget(null);
+    setTransferEmail('');
+  };
+
+  const confirmTransfer = async (e) => {
+    e.preventDefault();
+    if (!transferTarget || transferring) return;
+    if (transferEmail.trim().toLowerCase() !== String(transferTarget.email || '').trim().toLowerCase()) return;
+    setTransferring(true);
+    try {
+      const res = await usersApi.transferAdmin(transferTarget.id);
+      const recipientName = `${transferTarget.firstName} ${transferTarget.lastName}`.trim();
+      setTransferTarget(null);
+      setTransferEmail('');
+      notify(translateUI('users.transferAdminDone', { name: recipientName }));
+      if (onOwnershipTransferred) onOwnershipTransferred(res.user);
+    } catch (err) {
+      notify(translateUI("ui.failed_9500be") + err.message);
+    } finally {
+      setTransferring(false);
+    }
   };
 
   return (
@@ -139,7 +387,7 @@ export default function UsersRoles({ user, notify, onManageSubjects }) { // user
           </div>
           <div className="user-field">
             <label htmlFor="user-role" className="user-label">{translateUI("ui.role_c3f104")}</label>
-            <Select id="user-role" className="user-input" value={form.role} disabled={saving} onChange={e => setForm({ ...form, role: e.target.value })}>{ROLE_ORDER.filter(r => STAFF_ROLES.includes(r)).map(r => <option key={r} value={r}>{tr(ROLE_LABELS[r])}</option>)}</Select>
+            <Select id="user-role" className="user-input" value={form.role} disabled={saving} onChange={e => setForm({ ...form, role: e.target.value })}>{ROLE_ORDER.filter(r => STAFF_ROLES.includes(r) && r !== 'admin').map(r => <option key={r} value={r}>{tr(ROLE_LABELS[r])}</option>)}</Select>
           </div>
           <div className="user-form-foot">
             <p className="pw-note">{translateUI("ui.a_temporary_password_is_generated_and_emailed_to_the_user_with_th_9bb144")}</p>
@@ -217,15 +465,19 @@ export default function UsersRoles({ user, notify, onManageSubjects }) { // user
                               {p.id === user?.id && <span className="ur-you">{translateUI('users.youChip')}</span>}
                               {p.disabled && <span className="badge" data-testid="account-disabled">{translateUI('users.disabledChip')}</span>}
                             </strong>
-                            <small>{p.email}</small>
+                            <small>{p.email}{p.recoveryEmail ? ` · ${p.recoveryEmail}` : ''}</small>
                           </div>
                         </div>
-                        <div className="user-actions">
-                          {(p.role === 'faculty' || p.role === 'admin') && <StableButton className="user-act" onClick={() => setAssigning(p)}>{translateUI("ui.assignments_057d58")}</StableButton>}
-                          {ROLE_LABELS[p.role] && <StableButton className="user-act" onClick={() => resend(p)}>{translateUI("ui.resend_credentials_1ba6fd")}</StableButton>}
-                          <StableButton className="user-act" data-testid="account-toggle" disabled={p.id === user?.id} title={p.id === user?.id ? translateUI('account.cannotDisableSelf') : undefined} onClick={() => toggleDisabled(p)}>{translateUI(p.disabled ? 'users.enable' : 'users.disable')}</StableButton>
-                          <StableButton className="user-act danger" disabled={p.id === user?.id} title={p.id === user?.id ? translateUI('system.you_cannot_remove_your_own_account_bd66f1') : undefined} onClick={() => removeUser(p)}>{translateUI("ui.remove_e96390")}</StableButton>
-                        </div>
+                        <UserActionsMenu
+                          person={p}
+                          currentUserId={user?.id}
+                          resendingId={resendingId}
+                          onAssign={setAssigning}
+                          onTransfer={openTransfer}
+                          onResend={resend}
+                          onToggleDisabled={toggleDisabled}
+                          onRemove={removeUser}
+                        />
                       </div>
                     ))}
                   </div>
@@ -236,6 +488,61 @@ export default function UsersRoles({ user, notify, onManageSubjects }) { // user
         </div>
       )}
       {assigning && <AssignmentsPanel person={assigning} notify={notify} onManageSubjects={onManageSubjects} onClose={() => setAssigning(null)} />}
+      {pending && <ConfirmModal {...pending} onClose={() => setPending(null)} />}
+      {transferTarget && (
+        <GeistModal
+          onClose={closeTransfer}
+          role="alertdialog"
+          ariaLabel={translateUI('users.transferAdminTitle')}
+          overlayClassName="overlay-confirm"
+          className="confirm-modal"
+        >
+          <form onSubmit={confirmTransfer}>
+            <GeistModal.Body>
+              <div className="confirm-head-row">
+                <span className="confirm-icon" aria-hidden="true"><Icon name="warning" size={18} /></span>
+                <div className="confirm-copy">
+                  <GeistModal.Title>{translateUI('users.transferAdminTitle')}</GeistModal.Title>
+                  <GeistModal.Subtitle>
+                    {translateUI('users.transferAdminSubtitle', {
+                      name: `${transferTarget.firstName} ${transferTarget.lastName}`.trim(),
+                      email: transferTarget.email,
+                    })}
+                  </GeistModal.Subtitle>
+                </div>
+              </div>
+              <div className="user-field" style={{ marginTop: 14 }}>
+                <label htmlFor="transfer-admin-email" className="user-label">
+                  {translateUI('users.transferAdminPrompt', { email: transferTarget.email })}
+                </label>
+                <input
+                  id="transfer-admin-email"
+                  className="user-input"
+                  type="email"
+                  autoComplete="off"
+                  value={transferEmail}
+                  disabled={transferring}
+                  onChange={e => setTransferEmail(e.target.value)}
+                  placeholder={translateUI('users.transferAdminPlaceholder')}
+                  required
+                />
+              </div>
+            </GeistModal.Body>
+            <GeistModal.Actions className="confirm-actions">
+              <StableButton type="button" className="btn outline" disabled={transferring} onClick={closeTransfer}>
+                {translateUI("ui.cancel_77dfd2")}
+              </StableButton>
+              <StableButton
+                type="submit"
+                className="btn danger"
+                disabled={transferring || transferEmail.trim().toLowerCase() !== String(transferTarget.email || '').trim().toLowerCase()}
+              >
+                {transferring ? translateUI('users.transferAdminWorking') : translateUI('users.transferAdminConfirm')}
+              </StableButton>
+            </GeistModal.Actions>
+          </form>
+        </GeistModal>
+      )}
     </>
   );
 }

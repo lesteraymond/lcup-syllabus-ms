@@ -7,9 +7,11 @@ const { randomUUID } = require('node:crypto');
 const { requireAuth, requireAdmin, toSessionUser, endSessionsOf } = require('../middleware/auth');
 const googleProfile = require('../lib/googleProfile');
 const { AVATAR_DIR, avatarRelPath, avatarFile, avatarUrlFor } = require('../lib/avatar');
+const signature = require('../lib/signature');
 const { inTransaction, SERVER_ERROR } = require('../lib/http'); // SERVER_ERROR: what a client is told about an unexpected failure (the reason is logged)
 const { approvedTiedToAccount, accountRefused, CODE: APPROVED_CODE } = require('../lib/approvedRecords');
 const accountStatus = require('../lib/accountStatus');
+const adminTransfer = require('../lib/adminTransfer');
 const { createNotification } = require('../lib/notify');
 const { createLimiter } = require('../lib/rateLimit');
 const { generatePassword } = require('../lib/passwords');
@@ -77,8 +79,19 @@ router.get('/', requireAdmin, async (req, res) => {
     const [rows] = await req.app.locals.db.query(
       'SELECT user_id, email, role, first_name, last_name, avatar_path, created_at FROM users ORDER BY created_at DESC'
     );
+    const recoveryByUser = new Map();
+    if (rows.some((r) => r.role === 'student')) {
+      try {
+        const [spRows] = await req.app.locals.db.query(
+          'SELECT user_id, recovery_email FROM student_profiles WHERE recovery_email IS NOT NULL'
+        );
+        for (const sp of spRows) recoveryByUser.set(Number(sp.user_id), sp.recovery_email);
+      } catch (colErr) {
+        if (colErr && !['ER_BAD_FIELD_ERROR', 'ER_NO_SUCH_TABLE'].includes(colErr.code) && colErr.errno !== 1054 && colErr.errno !== 1146 && !/unexpected query/i.test(colErr.message || '')) throw colErr;
+      }
+    }
     const off = await accountStatus.disabledIds(req.app.locals.db);
-    res.json(rows.map((r) => ({ ...toUser(r), disabled: off.has(Number(r.user_id)) })));
+    res.json(rows.map((r) => ({ ...toUser(r), recoveryEmail: recoveryByUser.get(Number(r.user_id)) || null, disabled: off.has(Number(r.user_id)) })));
   } catch (err) {
     console.error('USERS ERROR:', err);
     fail(res, 500, SERVER_ERROR);
@@ -99,11 +112,18 @@ router.post('/', requireAdmin, async (req, res) => {
     if (!firstName || !lastName || !email) return fail(res, 400, 'first_name, last_name and email are required');
     if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return fail(res, 400, 'Invalid email address');
     if (!isSchoolEmail(email)) return fail(res, 400, 'Use an institutional email address ending in @' + domain() + '.');
+    if (role === 'admin') return fail(res, 400, 'Administrator accounts cannot be created directly. Use Transfer Admin to hand over ownership.');
     if (!ROLES.includes(role)) return fail(res, 400, 'Invalid role');
 
     const db = req.app.locals.db;
     const [existing] = await db.query('SELECT user_id FROM users WHERE LOWER(email) = ?', [email]);
     if (existing.length) return fail(res, 409, 'A user with this email is already registered');
+    try {
+      const [studentExisting] = await db.query('SELECT user_id FROM student_profiles WHERE LOWER(recovery_email) = ?', [email]);
+      if (studentExisting.length) return fail(res, 409, 'A user with this email is already registered');
+    } catch (colErr) {
+      if (colErr && !['ER_BAD_FIELD_ERROR', 'ER_NO_SUCH_TABLE'].includes(colErr.code) && colErr.errno !== 1054 && colErr.errno !== 1146 && !/unexpected query/i.test(colErr.message || '')) throw colErr;
+    }
 
     const password = generatePassword();
     const hash = await bcrypt.hash(password, 10);
@@ -111,11 +131,13 @@ router.post('/', requireAdmin, async (req, res) => {
       'INSERT INTO users (email, password_hash, must_change_password, role, first_name, last_name) VALUES (?, ?, 1, ?, ?, ?)',
       [email, hash, role, firstName, lastName]
     );
-    await passwordExpiry.setExpiry(db, result.insertId);
-    const mail = await mailer.sendCredentials({ to: email, name: firstName, password, reason: 'welcome' });
-    // In the administrator's Recent Activity (lib/accountActivity.js): whom they registered, and as what. Never the password.
-    await accountActivity.record(db, { userId: req.session.user.id, action: 'user_create', subject: `${firstName} ${lastName}`, notes: role });
-    await reviewStages.notifyNewReviewer(db, result.insertId, role);
+    const [, mail] = await Promise.all([
+      passwordExpiry.setExpiry(db, result.insertId),
+      mailer.sendCredentials({ to: email, name: firstName, password, reason: 'welcome' }),
+      // In the administrator's Recent Activity (lib/accountActivity.js): whom they registered, and as what. Never the password.
+      accountActivity.record(db, { userId: req.session.user.id, action: 'user_create', subject: `${firstName} ${lastName}`, notes: role }),
+      reviewStages.notifyNewReviewer(db, result.insertId, role),
+    ]);
     res.status(201).json({ id: result.insertId, email, role, firstName, lastName, emailSent: mail.sent, ...(mail.sent ? {} : { emailReason: mail.reason }) });
   } catch (err) {
     console.error('USERS ERROR:', err);
@@ -140,11 +162,23 @@ router.post('/:id/resend-credentials', requireAdmin, async (req, res) => {
     const user = rows[0];
     if (!user) return fail(res, 404, 'User not found');
     if (await accountStatus.isDisabled(db, id)) return res.status(409).json({ message: accountStatus.RESEND_DISABLED, error: accountStatus.RESEND_DISABLED, code: accountStatus.CODE });
-    if (user.role === 'student' || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(user.email)) return fail(res, 400, 'This account signs in with a student ID, not an email address.');
+    let targetEmail = user.email;
+    if (user.role === 'student') {
+      targetEmail = null;
+      try {
+        const [[sp]] = await db.query('SELECT recovery_email FROM student_profiles WHERE user_id = ?', [id]);
+        if (sp && sp.recovery_email) targetEmail = sp.recovery_email;
+      } catch (colErr) {
+        if (colErr && !['ER_BAD_FIELD_ERROR', 'ER_NO_SUCH_TABLE'].includes(colErr.code) && colErr.errno !== 1054 && colErr.errno !== 1146 && !/unexpected query/i.test(colErr.message || '')) throw colErr;
+      }
+    }
+    if (!targetEmail || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(targetEmail)) {
+      return fail(res, 400, 'This account signs in with a student ID and has no email address on file.');
+    }
 
     // Send first, change the password only if the email went out: a failed send must never leave someone with a password nobody has seen.
     const password = generatePassword();
-    const mail = await mailer.sendCredentials({ to: user.email, name: user.first_name, password, reason: 'welcome' });
+    const mail = await mailer.sendCredentials({ to: targetEmail, name: user.first_name, password, reason: 'welcome' });
     if (mail.sent) {
       await db.query('UPDATE users SET password_hash = ?, must_change_password = 1 WHERE user_id = ?', [await bcrypt.hash(password, 10), id]);
       await passwordExpiry.setExpiry(db, id);
@@ -153,7 +187,7 @@ router.post('/:id/resend-credentials', requireAdmin, async (req, res) => {
       await endSessionsOf(id); // the account's open sessions end too: the new password is the only way back in
       await accountActivity.record(db, { userId: req.session.user.id, action: 'user_credentials', subject: await accountActivity.personOf(db, id) }); // only when the password was replaced
     }
-    res.json({ id, email: user.email, emailSent: mail.sent, ...(mail.sent ? {} : { emailReason: mail.reason }) });
+    res.json({ id, email: targetEmail, emailSent: mail.sent, ...(mail.sent ? {} : { emailReason: mail.reason }) });
   } catch (err) {
     console.error('USERS ERROR:', err);
     fail(res, 500, SERVER_ERROR);
@@ -336,6 +370,84 @@ router.delete('/me/avatar', requireAuth, async (req, res) => {
   }
 });
 
+// Personal e-signature for staff accounts (faculty, dean/admin, Asst. VPAA, LIC Director, VPAA).
+// Automatically placed above the user's name on submitted, reviewed, and approved syllabi.
+const signatureUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { files: 1, fileSize: signature.MAX_SIGNATURE_BYTES },
+}).single('file');
+
+router.get('/me/signature', requireAuth, async (req, res) => {
+  try {
+    if (!ROLES.includes(req.session.user.role)) return fail(res, 403, 'E-signatures are available to staff accounts only.');
+    const signatureUrl = await signature.signatureUrlFor(req.session.user.id);
+    res.json({ signatureUrl });
+  } catch {
+    fail(res, 500, 'Could not load your signature.');
+  }
+});
+
+router.post('/me/signature', requireAuth, (req, res) => {
+  if (!ROLES.includes(req.session.user.role)) return fail(res, 403, 'E-signatures are available to staff accounts only.');
+  signatureUpload(req, res, async (err) => {
+    if (err) {
+      const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
+      return fail(res, status, err.code === 'LIMIT_FILE_SIZE' ? 'Signature image must be 2 MB or smaller.' : 'Draw or upload a valid PNG or JPEG signature image.');
+    }
+    try {
+      const userId = req.session.user.id;
+      const result = await signature.saveSignature(userId, req.file?.buffer);
+      if (!result.ok) return fail(res, result.status || 400, result.error);
+      await accountActivity.record(req.app.locals.db, { userId, action: 'signature_change', notes: 'upload' });
+      res.json({ signatureUrl: result.signatureUrl });
+    } catch (e) {
+      console.error('SIGNATURE ERROR:', e);
+      fail(res, 500, 'Could not save your signature. Please try again.');
+    }
+  });
+});
+
+router.delete('/me/signature', requireAuth, async (req, res) => {
+  try {
+    if (!ROLES.includes(req.session.user.role)) return fail(res, 403, 'E-signatures are available to staff accounts only.');
+    const userId = req.session.user.id;
+    const { existed, signatureUrl } = await signature.removeSignature(userId);
+    if (existed) await accountActivity.record(req.app.locals.db, { userId, action: 'signature_change', notes: 'remove' });
+    res.json({ signatureUrl });
+  } catch (e) {
+    console.error('SIGNATURE ERROR:', e);
+    fail(res, 500, 'Could not remove your signature. Please try again.');
+  }
+});
+
+router.get('/:id/signature', requireAuth, async (req, res) => {
+  try {
+    const targetId = Number(req.params.id);
+    if (!Number.isInteger(targetId) || targetId <= 0) return res.sendStatus(404);
+    const viewer = req.session.user;
+    const db = req.app.locals.db;
+
+    if (!isReviewer(viewer) && viewer.id !== targetId) {
+      const [uRows] = await db.query('SELECT role FROM users WHERE user_id = ?', [targetId]);
+      const targetRole = uRows && uRows[0] ? uRows[0].role : null;
+      let allowed = ['admin', 'asst_vpaa', 'lic_director', 'vpaa'].includes(targetRole);
+      if (!allowed) {
+        const [approvedRows] = await db.query("SELECT 1 FROM syllabi WHERE user_id = ? AND status = 'approved' LIMIT 1", [targetId]);
+        allowed = !!(approvedRows && approvedRows.length > 0);
+      }
+      if (!allowed) return res.sendStatus(404);
+    }
+
+    const bytes = await signature.readSignature(targetId);
+    if (!bytes) return res.sendStatus(404);
+    res.set({ 'Content-Type': 'image/png', 'Cache-Control': 'private, max-age=300', 'X-Content-Type-Options': 'nosniff' });
+    res.send(bytes);
+  } catch (e) {
+    console.error('SIGNATURE ERROR:', e);
+    fail(res, 500, 'Could not load that signature.');
+  }
+});
+
 // Anyone may see an avatar if they are an admin, the owner, or share a message thread with that user.
 // Everything else gets a 404 (not 403) so the route doesn't reveal which users have photos.
 router.get('/:id/avatar', requireAuth, async (req, res) => {
@@ -416,6 +528,36 @@ async function setAccountDisabled(req, res, disabled) {
 }
 router.post('/:id/disable', requireAdmin, (req, res) => setAccountDisabled(req, res, true));
 router.post('/:id/enable', requireAdmin, (req, res) => setAccountDisabled(req, res, false));
+
+// Transfer Academics Administrator ownership to another active staff account; the outgoing administrator becomes faculty.
+router.post('/:id/transfer-admin', requireAdmin, async (req, res) => {
+  try {
+    const db = req.app.locals.db;
+    const result = await adminTransfer.transferAdminOwnership(db, req.session.user.id, req.params.id);
+    req.session.user = { ...req.session.user, role: 'faculty' };
+    await Promise.all([
+      accountActivity.record(db, {
+        userId: result.from.id,
+        action: 'admin_transfer',
+        subject: result.to.name,
+        notes: result.to.previousRole,
+        request: req,
+      }),
+      createNotification(db, {
+        userId: result.to.id,
+        type: 'role_change',
+        title: 'Administrator ownership transferred to you',
+        body: `${result.from.name} transferred Academics Administrator ownership to your account. You now have full administrative access.`,
+      }),
+      !isReviewer({ role: result.to.previousRole }) ? reviewStages.notifyNewReviewer(db, result.to.id, 'admin') : Promise.resolve(),
+    ]);
+    res.json({ user: req.session.user, transferredTo: result.to });
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ message: err.message, error: err.message, ...(err.body || {}) });
+    console.error('ADMIN TRANSFER ERROR:', err);
+    fail(res, 500, 'Could not transfer administrator ownership. Please try again.');
+  }
+});
 
 // Offboarding: deleting the row removes access (the user can no longer sign in).
 router.delete('/:id', requireAdmin, async (req, res) => {

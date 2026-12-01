@@ -1,9 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { builderHash, builderState, newImportJobId, pageOfHash, readHash, routeOnLoad } from './builderRoute.js';
+import { builderHash, builderPath, builderState, isKnownAppPath, newImportJobId, pageOfHash, pageOfRoute, pagePath, readHash, routeOnLoad } from './builderRoute.js';
+import { navItems } from '../data/initialData.js';
 
-test('the page is the hash before any "?", with or without a leading slash; a malformed hash is no page', () => {
+test('the page is read from clean paths and legacy hashes; a malformed route is no page', () => {
+  assert.equal(pageOfRoute('/dashboard'), 'dashboard');
+  assert.equal(pageOfRoute('/my-syllabi/'), 'my-syllabi');
+  assert.equal(pageOfRoute('/builder?id=3&mode=upload'), 'builder');
+  assert.equal(pageOfRoute({ pathname: '/reports', search: '', hash: '' }), 'reports');
+  assert.equal(pageOfRoute({ pathname: '/', search: '', hash: '#reports' }), 'reports');
+  assert.equal(pageOfRoute({ pathname: '/', search: '', hash: '' }), '');
+  assert.equal(pagePath('dashboard'), '/dashboard');
   assert.equal(pageOfHash('#reports'), 'reports');
   assert.equal(pageOfHash('#/my-syllabi'), 'my-syllabi');
   assert.equal(pageOfHash('#builder?id=3&mode=upload'), 'builder');
@@ -12,7 +20,11 @@ test('the page is the hash before any "?", with or without a leading slash; a ma
   assert.equal(readHash('#builder?id=3').params.get('id'), '3');
 });
 
-test('builder hash round-trips the draft, the open PDF import and its scan', () => {
+test('builder path and hash round-trip the draft, the open PDF import and its scan', () => {
+  const path = builderPath({ id: 12, mode: 'upload', job: 'jabc12345678' });
+  assert.equal(path, '/builder?id=12&mode=upload&job=jabc12345678');
+  assert.deepEqual(builderState(path), { id: 12, mode: 'upload', job: 'jabc12345678' });
+  assert.equal(builderPath({}), '/builder');
   const hash = builderHash({ id: 12, mode: 'upload', job: 'jabc12345678' });
   assert.equal(hash, '#builder?id=12&mode=upload&job=jabc12345678');
   assert.deepEqual(builderState(hash), { id: 12, mode: 'upload', job: 'jabc12345678' });
@@ -51,4 +63,17 @@ test('scan ids are valid in the URL and differ each time, with or without crypto
 test('the rebuilt builder is the default: only VITE_NEW_BUILDER=false goes back, so a build without any .env ships the rebuilt one', () => {
   const app = readFileSync(new URL('../App.jsx', import.meta.url), 'utf8');
   assert.match(app, /const NEW_BUILDER = import.meta.env.VITE_NEW_BUILDER !== 'false';/);
+});
+
+test('refreshing on any known History API screen path mounts the app instead of 404, while unknown paths still show NotFound', () => {
+  const known = new Set(navItems.map(([key]) => key));
+  for (const path of ['/', '/index.html', '/dashboard', '/dashboard/', '/users', '/my-syllabi', '/builder', '/student-dashboard']) {
+    assert.equal(isKnownAppPath(path, known), true, path);
+  }
+  for (const path of ['/adadasd', '/dashboard/extra', '/%E0%A4%A', '/api/users']) {
+    assert.equal(isKnownAppPath(path, known), false, path);
+  }
+  assert.equal(pageOfRoute({ pathname: '/index.html', search: '', hash: '#reports' }), 'reports');
+  const main = readFileSync(new URL('../main.jsx', import.meta.url), 'utf8');
+  assert.match(main, /isKnownAppPath\(window\.location\.pathname/);
 });
